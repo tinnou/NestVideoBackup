@@ -9,6 +9,8 @@ import asyncio
 import configparser
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from cleanup import cleanup_old_videos
+from notify import send_error_notification, check_volume_health
+
 
 config_path = "/config/nest.ini"
 if not os.path.exists(config_path):
@@ -40,7 +42,11 @@ def strip_inline_comment(value):
     return value.strip()
 
 # Keys that are optional and have defaults
-OPTIONAL_KEYS = {'fetch_range', 'max_age_days', 'max_size_mb', 'cleanup_enabled'}
+OPTIONAL_KEYS = {
+    'fetch_range', 'max_age_days', 'max_size_mb', 'cleanup_enabled',
+    'notify_email_to', 'notify_email_from', 'notify_smtp_host',
+    'notify_smtp_port', 'notify_smtp_user', 'notify_smtp_password'
+}
 
 if 'nest' in config:
     for key, value in config['nest'].items():
@@ -94,10 +100,18 @@ def main():
     logger.info("Initialized a Data Syncer")
 
     def sync_schedule():
+        if not check_volume_health():
+            logger.error("Skipping sync — volume is not accessible.")
+            return
         try:
             des.sync()
         except Exception as e:
-            logger.info(f"An error occurred: {e}")
+            logger.error(f"An error occurred during sync: {e}")
+            send_error_notification(
+                subject="Sync error",
+                error=e,
+                context="Syncing camera events from Google Nest"
+            )
 
     # Create an event loop explicitly
     loop = asyncio.new_event_loop()
@@ -111,15 +125,37 @@ def main():
         minutes=REFRESH_INTERVAL,
         next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=10)
     )
+    # Update cleanup job if CLEANUP_ENABLED
     if CLEANUP_ENABLED:
+        def cleanup_schedule():
+            try:
+                cleanup_old_videos(MAX_AGE_DAYS, MAX_SIZE_MB)
+            except Exception as e:
+                logger.error(f"An error occurred during cleanup: {e}")
+                send_error_notification(
+                    subject="Cleanup error",
+                    error=e,
+                    context="Cleaning up old video files"
+                )
+
         scheduler.add_job(
-            lambda: cleanup_old_videos(MAX_AGE_DAYS, MAX_SIZE_MB),
+            cleanup_schedule,
             'interval',
             hours=24,
             next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=30)
         )
     else:
         logger.info("Cleanup is disabled, skipping cleanup scheduler.")
+
+
+
+    # Add a dedicated volume health check job to the scheduler
+    scheduler.add_job(
+        check_volume_health,
+        'interval',
+        minutes=15,
+        next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=5)
+    )
     scheduler.start()
 
     try:
